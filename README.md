@@ -5,7 +5,10 @@ These interface files enable the usage of [Marmot](https://github.com/MAteRialMO
 ## How to use Abaqus together with Marmot
 
 1. Copy one of the environment files (e.g., `abaqus_v6.env_gcc_compiler_linux` is recommended) to your working directory and rename it to `abaqus_v6.env`.
-2. Set the environment variable `MARMOT_DIR` to your `Marmot` directory containing the precompiled `Marmot` library. The default value of `MARMOT_DIR` will be set to `/usr/local`.
+2. If `Marmot` is not installed in a standard location, set the environment variables read by the environment file:
+   - `MARMOT_INSTALL_DIR`: the `Marmot` installation prefix; its `include` directory is used for the headers. Default: `/usr/local`.
+   - `MARMOT_INSTALL_LIBDIR`: the full path of the directory containing `libMarmot.so`. If not set, `/usr/local/lib`, `/usr/local/lib64`, `/usr/lib` and `/usr/lib64` are searched; the library is not looked for under `MARMOT_INSTALL_DIR`.
+   - `EIGEN_DIR`: the directory containing the Eigen headers (the one with `Eigen/Core`). If not set, `/usr/local/include/eigen3`, `/usr/include/eigen3`, `/opt/local/include/eigen3`, `/usr/local/include` and `/usr/include` are searched.
 3. Call your Abaqus job file via the command line: `abaqus j=myJob.inp user=user.cpp interactive`. 
 
 ## Necessary changes for usage with Abaqus version < 2019
