@@ -24,11 +24,21 @@
  */
 
 #include "AbaqusMarmotHelper.h"
+#include "Marmot/MarmotElement.h"
 #include "Marmot/MarmotElementFactory.h"
 #include "Marmot/MarmotElementProperty.h"
+#include "Marmot/MarmotMaterialHypoElastic.h"
 #include "Marmot/MarmotMaterialHypoElasticFactory.h"
 
 #include <Eigen/Dense>
+
+// Marmot names after the namespace rework (Marmot #124)
+using Marmot::Discretizations::ElementProperties;
+using Marmot::Discretizations::MaterialSection;
+using Marmot::Discretizations::Elements::Element;
+using Marmot::Materials::MaterialHypoElastic;
+using Marmot::Registry::ElementFactory;
+using Marmot::Registry::MaterialHypoElasticFactory;
 
 // Instantiate the global tables for Abaqus/Standard exactly once in this translation unit
 TableMap ElementTableMap;
@@ -106,13 +116,13 @@ extern "C" void FOR_NAME(uel,UEL)(
     const double* propertiesMaterial = &properties[0];
     const double* propertiesElement  = &properties[nPropertiesMaterial];
 
-    auto theElement = std::unique_ptr< MarmotElement >(
-      MarmotLibrary::MarmotElementFactory::createElement( elCodeToElName.at( elCode ).name, elementNumber ) );
+    auto theElement = std::unique_ptr< Element >(
+      ElementFactory::createElement( elCodeToElName.at( elCode ).name, elementNumber ) );
 
     theElement->assignNodeCoordinates( coordinates );
     theElement->assignProperty( ElementProperties( propertiesElement, nPropertiesElement ) );
     theElement->assignProperty(
-      MarmotMaterialSection( matCodeToMatName.at( matCode ).name, propertiesMaterial, nPropertiesMaterial ) );
+      MaterialSection( matCodeToMatName.at( matCode ).name, propertiesMaterial, nPropertiesMaterial ) );
 
     const int nNecessaryStateVars = theElement->getNumberOfRequiredStateVars();
 
@@ -134,7 +144,7 @@ extern "C" void FOR_NAME(uel,UEL)(
                                  MainConstants::AdditionalDefinitions::GeostaticStressDefinition ) ) {
       if ( lFlags[0] == MainConstants::UelFlags1::GeostaticStress ) {
         const double* geostaticProperties = &propertiesElement[nPropertiesElement + additionalDefinitionProperties];
-        theElement->setInitialConditions( MarmotElement::GeostaticStress, geostaticProperties );
+        theElement->setInitialConditions( Element::GeostaticStress, geostaticProperties );
       }
       additionalDefinitionProperties += 5;
     }
@@ -142,10 +152,29 @@ extern "C" void FOR_NAME(uel,UEL)(
     if ( MainConstants::hasFlag( additionalDefinitions,
                                  MainConstants::AdditionalDefinitions::MarmotMaterialInitialization ) &&
          stepNumber == 1 && incrementNumber == 1 ) {
-      theElement->setInitialConditions( MarmotElement::MarmotMaterialInitialization, nullptr );
+      theElement->setInitialConditions( Element::MarmotMaterialInitialization, nullptr );
     }
 
-    theElement->computeYourself( U, dU, rightHandSide, KMatrix, time, dTime, pNewDT );
+    try {
+      // Marmot expects the total time at the end of the increment; time[1] is the total time at its start.
+      theElement->computeKernels( U, dU, rightHandSide, KMatrix, time[1] + dTime, dTime );
+    }
+    catch ( const std::exception& e ) {
+      // Since Marmot #50, elements no longer suggest a new time increment but throw on failure.
+      pNewDT = 0.25;
+
+      std::string
+        msg = std::format( "MARMOT WARNING: Element computation failed, cutting back time increment. Reason: {}",
+                           e.what() );
+      printAbaqusMessage( msg, -1 );
+
+      return;
+    }
+
+    // Marmot returns the internal force vector F_int (Marmot #50); Abaqus/Standard expects the residual
+    // F_ext - F_int.
+    for ( int i = 0; i < nDegreesOfFreedom; i++ )
+      rightHandSide[i] = -rightHandSide[i];
   }
   catch ( const std::exception& e ) {
     handleAbaqusException( e, "UEL" );
@@ -204,11 +233,8 @@ extern "C" void FOR_NAME(umat,UMAT)(
     auto             endPos = std::min( matNameView.find( ' ' ), matNameView.find( '-' ) );
     std::string      strippedName( matNameView.substr( 0, endPos ) );
 
-    auto material = std::unique_ptr< MarmotMaterialHypoElastic >(
-      MarmotLibrary::MarmotMaterialHypoElasticFactory::createMaterial( strippedName,
-                                                                       materialProperties,
-                                                                       nMaterialProperties,
-                                                                       noEl ) );
+    auto material = std::unique_ptr< MaterialHypoElastic >(
+      MaterialHypoElasticFactory::createMaterial( strippedName, materialProperties, nMaterialProperties, noEl ) );
 
     if ( material->getNumberOfRequiredStateVars() > nStateVars ) {
       throw std::invalid_argument(
@@ -220,8 +246,8 @@ extern "C" void FOR_NAME(umat,UMAT)(
 
     material->setCharacteristicElementLength( charElemLength );
 
-    MarmotMaterialHypoElastic::timeInfo ti;
-    ti.time = time[1];
+    MaterialHypoElastic::timeInfo ti;
+    ti.time = time[1] + dtime; // total time at the end of the increment
     ti.dT   = dtime;
 
     try {
@@ -230,8 +256,8 @@ extern "C" void FOR_NAME(umat,UMAT)(
         Eigen::Map< const Eigen::VectorXd > abqDStrain( dStrain, nTensor );
         Eigen::Map< Eigen::MatrixXd >       abqDStressDStrain( dStress_dStrain, nTensor, nTensor );
 
-        Marmot::Matrix6d dStress_dStrain66 = Marmot::Matrix6d::Zero();
-        Marmot::Vector6d dStrain6          = Marmot::Vector6d::Zero();
+        Marmot::Math::Matrix6d dStress_dStrain66 = Marmot::Math::Matrix6d::Zero();
+        Marmot::Math::Vector6d dStrain6          = Marmot::Math::Vector6d::Zero();
 
         int abq2voigt[6] = { 0 };
         for ( int i = 0; i < nDirect; i++ )
@@ -239,7 +265,7 @@ extern "C" void FOR_NAME(umat,UMAT)(
         for ( int i = 0; i < nShear; i++ )
           abq2voigt[nDirect + i] = 3 + i;
 
-        MarmotMaterialHypoElastic::state3D state;
+        MaterialHypoElastic::state3D state;
         state.stateVars            = stateVars;
         state.elasticEnergyDensity = sSE;
         state.stress.setZero();
@@ -263,10 +289,10 @@ extern "C" void FOR_NAME(umat,UMAT)(
       else if ( nDirect == 2 ) {
         Eigen::Map< Eigen::MatrixXd > abqDStressDStrain( dStress_dStrain, nTensor, nTensor );
 
-        Marmot::Matrix3d dStress_dStrain33 = Marmot::Matrix3d::Zero();
-        Marmot::Vector3d dStrain3          = Marmot::Vector3d::Zero();
+        Marmot::Math::Matrix3d dStress_dStrain33 = Marmot::Math::Matrix3d::Zero();
+        Marmot::Math::Vector3d dStrain3          = Marmot::Math::Vector3d::Zero();
 
-        MarmotMaterialHypoElastic::state2D state;
+        MaterialHypoElastic::state2D state;
         state.stateVars            = stateVars;
         state.elasticEnergyDensity = sSE;
 
@@ -287,7 +313,7 @@ extern "C" void FOR_NAME(umat,UMAT)(
         }
       }
       else if ( nDirect == 1 ) {
-        MarmotMaterialHypoElastic::state1D state;
+        MaterialHypoElastic::state1D state;
         state.stateVars            = stateVars;
         state.elasticEnergyDensity = sSE;
 
